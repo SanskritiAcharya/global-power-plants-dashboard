@@ -1,6 +1,7 @@
 import json
 
 import pandas as pd
+import plotly.colors as pc
 import plotly.express as px
 import plotly.graph_objects as go
 import streamlit as st
@@ -247,12 +248,36 @@ with tab_map:
         by_state["late_share"] = by_state["late_share"].astype(float)
         by_state["name"] = by_state["state"].map(state_names)
 
+        # one colour range for both charts, so a bar can borrow its state's exact map colour
+        lo, hi = by_state[col].min(), by_state[col].max()
+
+        def map_colour(v):
+            return pc.sample_colorscale(ramp, [0.5 if hi == lo else (v - lo) / (hi - lo)])[0]
+
+        # the clicked state is shared by the map and the bars. a state that the filters removed is dropped
+        if st.session_state.get("map_pick") not in set(by_state["state"]):
+            st.session_state["map_pick"] = None
+        pick = st.session_state["map_pick"]
+        nonce = st.session_state.setdefault("map_pick_nonce", 0)
+        code_of = dict(zip(by_state["name"], by_state["state"]))
+
+        def on_pick(key):
+            points = st.session_state[key].selection.points
+            clicked = None
+            if points:
+                p = points[0]
+                clicked = p.get("location") or code_of.get(p.get("y"))
+            # clicking the picked state again clears the pick
+            st.session_state["map_pick"] = None if clicked in (None, st.session_state.get("map_pick")) else clicked
+            st.session_state["map_pick_nonce"] += 1  # fresh charts, so the next click always registers
+
         map_col, rank_col = st.columns([7, 5], gap="large")
         with map_col:
             fig = px.choropleth(by_state, geojson=geo, locations="state", color=col, hover_name="name",
-                                color_continuous_scale=ramp, custom_data=["orders"])
+                                color_continuous_scale=ramp, range_color=[lo, hi], custom_data=["orders"])
             fig.update_traces(
                 marker_line_color="white", marker_line_width=1,
+                marker_opacity=[1 if pick in (None, c) else 0.25 for c in by_state["state"]],
                 hovertemplate=f"<b>%{{hovertext}}</b><br>{metric}: %{{z:{fmt}}}{suffix}"
                               "<br>%{customdata[0]:,} orders<extra></extra>")
             fig.update_geos(fitbounds="locations", visible=False, bgcolor="white")
@@ -262,25 +287,32 @@ with tab_map:
                 ticksuffix=" days" if suffix == " days" else "", tickfont=dict(color=TEXT, size=13)))
             fig.update_layout(height=500, margin=dict(l=0, r=0, t=0, b=0), paper_bgcolor="white",
                               font=dict(family=FONT, color=INK), dragmode=False)
-            st.plotly_chart(fig, width="stretch", config=no_toolbar)
+            key = f"map_click_{nonce}"
+            st.plotly_chart(fig, width="stretch", config=no_toolbar, key=key,
+                            on_select=lambda key=key: on_pick(key), selection_mode="points")
         with rank_col:
             # ranked bars stop big, empty states like Amazonas from looking more important than they are
             ranked = by_state[by_state["orders"] >= 30].sort_values(col, ascending=metric == "Review score")
             ranked = ranked.head(10).iloc[::-1]
-            lead = ranked[col].iloc[-1]
-            accent = BLUE if metric == "Orders" else ORANGE
+            # the last row is the #1 bar (worst, or most orders). it is the one highlighted unless a state is picked
+            ranked_codes = ranked["state"].tolist()
+            focus = pick if pick is not None else ranked_codes[-1]
             chart_title("Top 10 states" if metric == "Orders" else "Worst 10 states", small=True)
             fig = go.Figure(go.Bar(
-                x=ranked[col], y=ranked["name"], orientation="h",
-                marker_color=[accent if v == lead else GREY for v in ranked[col]],
+                x=ranked[col].tolist(), y=ranked["name"].tolist(), orientation="h",
+                marker_color=[map_colour(v) if c == focus else GREY for c, v in zip(ranked_codes, ranked[col])],
                 text=[format(v, fmt) + (suffix if suffix != " stars" else "") for v in ranked[col]],
-                textposition="outside", cliponaxis=False, textfont=dict(color=INK), customdata=ranked["orders"],
-                hovertemplate=f"%{{y}}<br>%{{x:{fmt}}}{suffix}<br>%{{customdata:,}} orders<extra></extra>"))
+                textposition="outside", cliponaxis=False, textfont=dict(color=INK), customdata=ranked["orders"].tolist(),
+                marker_opacity=[1 if pick in (None, c) else 0.25 for c in ranked_codes],
+                hovertemplate=f"<b>%{{y}}</b><br>{metric}: %{{x:{fmt}}}{suffix}"
+                              "<br>%{customdata:,} orders<extra></extra>"))
             fig = bar_tidy(fig, 450)
             fig.update_layout(margin=dict(r=90))
             if metric == "Review score":
                 fig.update_xaxes(range=[min(3.0, ranked[col].min() - 0.2), 5])
-            st.plotly_chart(fig, width="stretch", config=no_toolbar)
+            key = f"bar_click_{nonce}"
+            st.plotly_chart(fig, width="stretch", config=no_toolbar, key=key,
+                            on_select=lambda key=key: on_pick(key), selection_mode="points")
         if metric == "Orders":
             takeaway("São Paulo places about 4 in 10 orders. Big northern states fill the map but order very little.")
         else:
